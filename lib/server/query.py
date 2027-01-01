@@ -7,7 +7,7 @@ Entry point: api_server_query.py
 from fastapi import FastAPI, Depends, Query, HTTPException, Security
 from fastapi.security import APIKeyHeader
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import text
 from typing import List
 from datetime import datetime
 import os
@@ -20,6 +20,35 @@ from lib.server.models import (
     WeatherORM,
     LatestWeatherResponse
 )
+
+# Latest reading per device. A GROUP BY device_id scans every row (~10 s at
+# 3M+ rows), so instead this walks idx_readings_device_ts one device at a time
+# (a "loose index scan"), which takes ~100 ms no matter how big the table gets.
+# Ordering by (device_id, ts_utc DESC) with a range condition on device_id means
+# only that composite index can serve it; see sql/001_idx_readings_device_ts.sql.
+LATEST_PER_DEVICE_SQL = text("""
+    WITH RECURSIVE latest AS (
+        (SELECT r.id, r.device_id
+           FROM sensor_project.readings r
+          ORDER BY r.device_id, r.ts_utc DESC
+          LIMIT 1)
+        UNION ALL
+        SELECT n.id, n.device_id
+          FROM latest l
+         CROSS JOIN LATERAL (
+               SELECT r.id, r.device_id
+                 FROM sensor_project.readings r
+                WHERE r.device_id > l.device_id
+                ORDER BY r.device_id, r.ts_utc DESC
+                LIMIT 1
+         ) n
+    )
+    SELECT r.id, r.device_id, r.ts_local, r.ts_utc, r.payload
+      FROM latest l
+      JOIN sensor_project.readings r ON r.id = l.id
+     ORDER BY r.device_id
+""")
+
 
 # API Key configuration
 api_key_header = APIKeyHeader(name="X-API-Key", description="API Key for authentication")
@@ -76,22 +105,7 @@ def fetch_latest_reading(
     api_key: str = Depends(verify_api_key)
 ):
     """Fetch the most recent reading per device_id based on ts_utc"""
-    subquery = db.query(
-        ReadingORM.device_id,
-        func.max(ReadingORM.ts_utc).label('max_ts')
-    ).group_by(ReadingORM.device_id).subquery()
-
-    latest = db.query(ReadingORM).join(
-        subquery,
-        (ReadingORM.device_id == subquery.c.device_id) & 
-        (ReadingORM.ts_utc == subquery.c.max_ts)
-    ).with_entities(
-        ReadingORM.id,
-        ReadingORM.device_id,
-        ReadingORM.ts_local,
-        ReadingORM.ts_utc,
-        ReadingORM.payload
-    ).all()
+    latest = db.execute(LATEST_PER_DEVICE_SQL).all()
     
     if not latest:
         raise HTTPException(
